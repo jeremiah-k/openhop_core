@@ -393,3 +393,63 @@ async def test_a_restarted_server_accepts_clients_again():
     await writer_b.wait_closed()
     await server.stop()
     assert server._closing is True
+
+
+@pytest.mark.asyncio
+async def test_reconnecting_login_retry_gets_its_own_completion():
+    from unittest.mock import AsyncMock
+
+    from openhop_core.companion.constants import (
+        PUSH_CODE_LOGIN_SUCCESS,
+        RESP_CODE_SENT,
+    )
+    from openhop_core.companion.frame_server.transport import _command_queue
+    from openhop_core.companion.models import SentResult
+
+    response = asyncio.get_running_loop().create_future()
+    bridge = Mock()
+    bridge._start_frame_login_request = AsyncMock(
+        return_value={
+            "success": True,
+            "sent": SentResult(success=True, is_flood=True, expected_ack=1, timeout_ms=1000),
+            "task": response,
+            "session_owner": False,
+        }
+    )
+    server = CompanionFrameServer(bridge, "hash", port=0)
+    tasks = []
+
+    def spawn(coro, _label):
+        task = asyncio.create_task(coro)
+        tasks.append(task)
+        return task
+
+    server._spawn_request_task = spawn
+    queue_a, queue_b = asyncio.Queue(), asyncio.Queue()
+
+    async def retry(queue):
+        server._write_queue = queue
+        server._client_writer = _RecordingWriter()
+        token = _command_queue.set((server, queue))
+        try:
+            await server._cmd_send_login(b"k" * 32 + b"pw")
+        finally:
+            _command_queue.reset(token)
+
+    try:
+        await retry(queue_a)
+        await retry(queue_b)
+        await retry(queue_b)
+        assert len(tasks) == 2
+        response.set_result({"success": True, "tag": 1})
+        await asyncio.wait_for(asyncio.gather(*tasks), 1)
+        assert queue_a.qsize() == 1
+        assert queue_b.qsize() == 3
+        assert queue_a.get_nowait()[3] == RESP_CODE_SENT
+        assert [queue_b.get_nowait()[3] for _ in range(3)] == [
+            RESP_CODE_SENT, RESP_CODE_SENT, PUSH_CODE_LOGIN_SUCCESS
+        ]
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)

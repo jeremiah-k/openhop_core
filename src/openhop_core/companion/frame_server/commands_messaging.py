@@ -41,6 +41,7 @@ from ..constants import (
     TXT_TYPE_SIGNED_PLAIN,
 )
 from ..models import QueuedMessage
+from .transport import _command_queue
 
 logger = logging.getLogger("CompanionFrameServer")
 
@@ -465,18 +466,33 @@ class _MessagingCommandsMixin:
             if len(data) > PUB_KEY_SIZE
             else ""
         )
+        command_owner = _command_queue.get()
+        queue = (
+            command_owner[1]
+            if command_owner is not None and command_owner[0] is self
+            else self._write_queue
+        )
         started = await self.bridge._start_frame_login_request(pubkey, password)
+        if self._closing or self._write_queue is not queue:
+            return
         if not started.get("success"):
             self._write_request_start_error(started)
             return
         self._write_sent_result(started["sent"], default_timeout_ms=LOGIN_TIMEOUT_HINT_MS)
-        if not started.get("session_owner", True):
-            # A previous command already owns the one completion writer for this
-            # logical login session. This retry only sends another radio packet.
+        response = started["task"]
+        owners = self._login_completion_owners
+        if response in owners and owners[response] is queue:
+            # Same radio session, same connection: retries get SENT but only
+            # one eventual completion. A replacement has its own queue.
             return
+        owners[response] = queue
 
         async def _write_login_result() -> None:
-            result = await started["task"]
+            # The bridge owns the radio task. Cancelling one client's writer
+            # must not cancel a response another client may be awaiting.
+            result = await asyncio.shield(response)
+            if self._closing or self._write_queue is not queue:
+                return
             if result.get("timeout"):
                 logger.debug("Login request timed out for %s; no login push sent", pubkey[:6].hex())
                 return

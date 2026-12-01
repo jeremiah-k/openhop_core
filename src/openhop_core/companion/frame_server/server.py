@@ -14,6 +14,7 @@ Frame format:
 import asyncio
 import logging
 from typing import Any, Callable, Optional, Tuple, Union
+from weakref import WeakKeyDictionary
 
 from ..constants import (
     ADV_TYPE_NONE,
@@ -144,6 +145,8 @@ class CompanionFrameServer(
         self._write_queue: Optional[asyncio.Queue] = None
         self._writer_task: Optional[asyncio.Task] = None
         self._client_attach_lock = asyncio.Lock()
+        # One completion writer per pending radio login and client generation.
+        self._login_completion_owners: WeakKeyDictionary = WeakKeyDictionary()
         # Set by stop() before it touches the listener or waits for the attach
         # lock: once shutdown has begun, no client may start a handler on the
         # closing server.
