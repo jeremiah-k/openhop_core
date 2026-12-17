@@ -3217,6 +3217,11 @@ def test_enqueue_frame_refuses_a_closed_or_closing_transport():
     into that queue would lose the frame together with the dying client, so
     callers that retire durable state on a ``True`` return must see a
     refusal instead.
+
+    A write queue without a writer is never a teardown state — attach
+    publishes writer and queue together under the lock, writer first, and
+    every teardown clears the queue before the writer reference — so the
+    queue alone stays authoritative there.
     """
     server = CompanionFrameServer(Mock(), "hash", port=0)
 
@@ -3236,9 +3241,9 @@ def test_enqueue_frame_refuses_a_closed_or_closing_transport():
     assert server._enqueue_frame(b"\x02") is False
     assert server._write_queue.qsize() == 1
 
-    server._client_writer = None  # torn down between writer and queue
-    assert server._enqueue_frame(b"\x03") is False
-    assert server._write_queue.qsize() == 1
+    server._client_writer = None  # direct write queue, no transport attached
+    assert server._enqueue_frame(b"\x03") is True
+    assert server._write_queue.qsize() == 2
 
 
 # ---------------------------------------------------------------------------

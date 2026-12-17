@@ -155,12 +155,15 @@ class _FrameTransportMixin:
             )
             return False
         writer = getattr(self, "_client_writer", None)
-        if writer is None or writer.is_closing():
-            # The socket is already dead (or tearing down) while the server has
-            # not processed the disconnect yet — exactly the killed-client
-            # mid-drain shape. A frame admitted here dies with the client's
-            # write queue, so callers that retire durable state on the strength
-            # of a ``True`` return would lose the message. Refuse instead.
+        if writer is not None and writer.is_closing():
+            # The socket is already dead while the server has not processed the
+            # disconnect yet — exactly the killed-client mid-drain shape. A
+            # frame admitted here dies with the client's write queue, so
+            # callers that retire durable state on the strength of a ``True``
+            # return would lose the message. Refuse instead. A write queue
+            # without a writer is never a production state (attach publishes
+            # both under the lock, writer first), so the queue alone stays
+            # authoritative there.
             logger.debug("Client transport closed or closing; refusing outbound frame")
             return False
         frame = bytes([FRAME_OUTBOUND_PREFIX]) + struct.pack("<H", len(data)) + data
@@ -424,7 +427,9 @@ class _FrameTransportMixin:
             self._client_writer = writer
             self._configure_socket(writer)
             extra = max(0, self.bridge.contacts.max_contacts - DEFAULT_MAX_CONTACTS)
-            local_write_queue: asyncio.Queue = asyncio.Queue(maxsize=self._WRITE_QUEUE_MAXSIZE + extra)
+            local_write_queue: asyncio.Queue = asyncio.Queue(
+                maxsize=self._WRITE_QUEUE_MAXSIZE + extra
+            )
             self._write_queue = local_write_queue
             self._setup_push_callbacks()
             logger.info("Companion client connected (port=%s)", self.port)
