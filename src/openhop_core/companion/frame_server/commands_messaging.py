@@ -48,6 +48,7 @@ from ..constants import (
     TXT_TYPE_SIGNED_PLAIN,
 )
 from ..models import QueuedMessage
+from .transport import _command_queue
 
 logger = logging.getLogger("CompanionFrameServer")
 
@@ -472,7 +473,15 @@ class _MessagingCommandsMixin:
         return head + clipped
 
     def _build_message_frame(self, msg: "QueuedMessage") -> bytes:
-        """Encode a QueuedMessage into a response frame (shared by base and subclasses)."""
+        """Encode a QueuedMessage into a response frame (shared by base and subclasses).
+
+        The complete frame must fit ``MAX_PAYLOAD_SIZE`` — the firmware
+        ``writeFrame()`` refuses to write a larger one — so the message text is
+        truncated to the room left after the fixed header.  Only the text is
+        shortened: the header (code, SNR, sender prefix, path length, type,
+        timestamp) and the 4-byte signed-author prefix are always emitted in
+        full.
+        """
         snr_byte = max(-128, min(127, int(round(getattr(msg, "snr", 0) * 4))))
         if snr_byte < 0:
             snr_byte += 256
@@ -550,13 +559,36 @@ class _MessagingCommandsMixin:
         )
         return self._fit_message_text(head, text_bytes)
 
-    async def _cmd_sync_next_message(self, data: bytes) -> None:
+    def _sync_memory_message(self) -> bool:
+        """Handle one memory entry; False means only that the queue was empty.
+
+        No await separates pop, frame admission and rollback. A failed enqueue
+        restores the original FIFO head without evicting another message.
+        """
         msg = self.bridge.sync_next_message()
         if msg is None:
-            msg = await asyncio.to_thread(self._sync_next_from_persistence)
-        if msg is None:
+            return False
+        accepted = False
+        try:
+            accepted = self._write_frame(self._build_message_frame(msg))
+            if accepted:
+                msg.frame_enqueued = True
+        finally:
+            if not accepted:
+                self.bridge.message_queue.restore_front(msg)
+        return True
+
+    async def _cmd_sync_next_message(self, data: bytes) -> None:
+        if self._sync_memory_message():
+            return
+        queue = self._write_queue
+        persisted = await asyncio.to_thread(self._sync_next_from_persistence)
+        if self._write_queue is not queue:
+            return
+        if persisted is None:
             self._write_frame(bytes([RESP_CODE_NO_MORE_MESSAGES]))
             return
+        msg = persisted[1] if isinstance(persisted, tuple) else persisted
         self._write_frame(self._build_message_frame(msg))
 
     async def _cmd_send_login(self, data: bytes) -> None:
@@ -569,18 +601,33 @@ class _MessagingCommandsMixin:
             if len(data) > PUB_KEY_SIZE
             else ""
         )
+        command_owner = _command_queue.get()
+        queue = (
+            command_owner[1]
+            if command_owner is not None and command_owner[0] is self
+            else self._write_queue
+        )
         started = await self.bridge._start_frame_login_request(pubkey, password)
+        if self._closing or self._write_queue is not queue:
+            return
         if not started.get("success"):
             self._write_request_start_error(started)
             return
         self._write_sent_result(started["sent"], default_timeout_ms=LOGIN_TIMEOUT_HINT_MS)
-        if not started.get("session_owner", True):
-            # A previous command already owns the one completion writer for this
-            # logical login session. This retry only sends another radio packet.
+        response = started["task"]
+        owners = self._login_completion_owners
+        if response in owners and owners[response] is queue:
+            # Same radio session, same connection: retries get SENT but only
+            # one eventual completion. A replacement has its own queue.
             return
+        owners[response] = queue
 
         async def _write_login_result() -> None:
-            result = await started["task"]
+            # The bridge owns the radio task. Cancelling one client's writer
+            # must not cancel a response another client may be awaiting.
+            result = await asyncio.shield(response)
+            if self._closing or self._write_queue is not queue:
+                return
             if result.get("timeout"):
                 logger.debug("Login request timed out for %s; no login push sent", pubkey[:6].hex())
                 return
